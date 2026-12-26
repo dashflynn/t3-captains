@@ -1,0 +1,874 @@
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 51e10970..c1b06dbb 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -260,6 +260,7 @@ import { blockConfirmationShortcut, isInsideKeybindingCapture } from "../shortcu
+ import { Button } from "./ui/button";
+ import { SharedTooltipTrigger } from "./ui/shared-tooltip";
+ import { SidebarContent, SidebarGroup, useSidebarMobile } from "./ui/sidebar";
++import { Captains, openMakeCaptain } from "./captains/Captains";
+ import {
+   joinableGroups,
+   openThreadGroupDialog,
+@@ -3496,6 +3497,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+           return;
+         }
+         switch (clicked.value) {
++          case "captain":
++            openMakeCaptain(thread);
++            return;
+           case "group":
+             openThreadGroupDialog({ kind: "add", threads: [thread] });
+             return;
+@@ -3879,6 +3883,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+         }
+       >
+         <SidebarGroup className="flex-1" role="presentation">
++          {isSearchingThreads || showRecentSearches ? null : (
++            <Captains routeThreadKey={routeThreadKey} onOpen={navigateToThread} />
++          )}
+           {showRecentSearches ? (
+             <>
+               <SidebarRecentSearches
+diff --git a/apps/web/src/components/captains/Captains.tsx b/apps/web/src/components/captains/Captains.tsx
+new file mode 100644
+index 00000000..c4073913
+--- /dev/null
++++ b/apps/web/src/components/captains/Captains.tsx
+@@ -0,0 +1,439 @@
++import { useAtomValue } from "@effect/atom-react";
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
++import type { ScopedThreadRef } from "@t3tools/contracts/environment";
++import { clampManagedRuntimeMode } from "@t3tools/contracts/managedPolicy";
++import type { ModelSelection } from "@t3tools/contracts/modelSelection";
++import type { ServerSettings } from "@t3tools/contracts/settings";
++import { scopeThreadRef } from "@t3tools/client-runtime/environment";
++import { CameraIcon, PencilIcon, PlusIcon } from "lucide-react";
++import { useState } from "react";
++import { create } from "zustand";
++
++import { useEnvironmentSettings } from "../../hooks/useSettings";
++import { cn, randomUUID } from "../../lib/utils";
++import { type ProviderInstanceEntry, providerInstanceEntriesFor } from "../../providerInstances";
++import { useQuietThreadShells } from "../../state/entities";
++import { useEnvironments } from "../../state/environments";
++import { useManagedPolicy } from "../../state/managedPolicy";
++import { providersIgnoringCheckedAtAtom } from "../../state/server";
++import { useUiStateStore } from "../../uiStateStore";
++import { DialogWindow } from "../DialogWindow";
++import { resolveThreadLastVisitedAt } from "../Sidebar.logic";
++import { Button } from "../ui/button";
++import {
++  Dialog,
++  DialogDescription,
++  DialogFooter,
++  DialogHeader,
++  DialogPanel,
++  DialogPopup,
++  DialogTitle,
++} from "../ui/dialog";
++import { Input } from "../ui/input";
++import { Label } from "../ui/label";
++import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
++import { Textarea } from "../ui/textarea";
++import {
++  type Captain,
++  type CaptainStatus,
++  captainsOf,
++  MAX_NAME_LENGTH,
++  MAX_ROLE_LENGTH,
++  threadKeyOf,
++  threadStatus,
++} from "./captains.logic";
++import { photoFromFile, useCaptainPhotos } from "./photos";
++import { useCaptainActions } from "./useCaptainActions";
++
++type Thread = EnvironmentThreadShell;
++type Request =
++  | { readonly kind: "new" }
++  | { readonly kind: "promote"; readonly thread: Thread }
++  | { readonly kind: "edit"; readonly captain: Captain };
++
++const useRequest = create<{ request: (Request & { key: string }) | null }>(() => ({
++  request: null,
++}));
++const openCaptainDialog = (request: Request) =>
++  useRequest.setState({ request: { ...request, key: randomUUID() } });
++
++/** Opens the editor for a captain, or offers to make an ordinary thread one. */
++export function openMakeCaptain(thread: Thread) {
++  const [captain] = captainsOf([thread]);
++  openCaptainDialog(captain ? { kind: "edit", captain } : { kind: "promote", thread });
++}
++
++const STATUS: Record<CaptainStatus, { readonly label: string; readonly dot: string }> = {
++  attention: { label: "Needs you", dot: "bg-amber-500" },
++  working: { label: "Working", dot: "bg-emerald-500 motion-safe:animate-pulse" },
++  unread: { label: "New result", dot: "bg-blue-500" },
++  idle: { label: "Idle", dot: "" },
++};
++const URGENCY: ReadonlyArray<CaptainStatus> = ["attention", "working", "unread"];
++
++function Avatar(props: { photo: string | undefined; name: string; className: string }) {
++  if (props.photo)
++    return (
++      <img
++        src={props.photo}
++        alt=""
++        draggable={false}
++        className={cn("rounded-full object-cover", props.className)}
++      />
++    );
++  const hue = [...props.name].reduce((sum, letter) => sum + letter.codePointAt(0)! * 47, 0) % 360;
++  return (
++    <span
++      aria-hidden
++      className={cn(
++        "flex items-center justify-center rounded-full font-semibold text-white",
++        props.className,
++      )}
++      style={{ backgroundColor: `hsl(${hue} 45% 42%)` }}
++    >
++      {[...props.name.trim()][0]?.toUpperCase() ?? "?"}
++    </span>
++  );
++}
++
++/** The captains at the top of the sidebar, and the dialog that makes and edits them. */
++export function Captains(props: {
++  readonly routeThreadKey: string | null;
++  readonly onOpen: (ref: ScopedThreadRef) => void;
++}) {
++  const captains = captainsOf(useQuietThreadShells());
++  const [photos] = useCaptainPhotos();
++  const visited = useUiStateStore((store) => store.threadLastVisitedAtById);
++  const request = useRequest((state) => state.request);
++  const statusOf = (thread: Thread) =>
++    threadStatus(
++      thread,
++      resolveThreadLastVisitedAt(thread.lastVisitedAt, visited[threadKeyOf(thread)]),
++    );
++  const close = () => useRequest.setState({ request: null });
++
++  return (
++    <section aria-label="Captains" className="mb-3 px-1">
++      <div className="mb-1 flex h-7 items-center justify-between pl-1">
++        <h2 className="text-xs font-medium text-sidebar-muted-foreground">Captains</h2>
++        <Button
++          size="icon-xs"
++          variant="ghost"
++          aria-label="New captain"
++          onClick={() => openCaptainDialog({ kind: "new" })}
++        >
++          <PlusIcon />
++        </Button>
++      </div>
++      <ul className="grid grid-cols-3 gap-1">
++        {captains.map((captain) => {
++          const statuses = [captain.thread, ...captain.crew].map(statusOf);
++          const status = URGENCY.find((candidate) => statuses.includes(candidate)) ?? "idle";
++          const crew = captain.crew.length;
++          return (
++            <li key={captain.key} className="group/captain relative min-w-0">
++              <button
++                type="button"
++                aria-current={captain.key === props.routeThreadKey ? "page" : undefined}
++                aria-label={`${captain.name}${captain.role ? `, ${captain.role}` : ""}. ${STATUS[status].label}. ${crew} crew ${crew === 1 ? "thread" : "threads"}`}
++                onClick={() =>
++                  props.onOpen(scopeThreadRef(captain.thread.environmentId, captain.thread.id))
++                }
++                onContextMenu={(event) => {
++                  event.preventDefault();
++                  openCaptainDialog({ kind: "edit", captain });
++                }}
++                className="flex w-full cursor-pointer flex-col items-center rounded-lg px-1 py-2 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring aria-[current=page]:bg-sidebar-row-active"
++              >
++                <span className="relative">
++                  <Avatar
++                    photo={photos[captain.key]}
++                    name={captain.name}
++                    className="size-12 text-lg"
++                  />
++                  {status === "idle" ? null : (
++                    <span
++                      className={cn(
++                        "absolute right-0 bottom-0 size-3 rounded-full border-2 border-sidebar",
++                        STATUS[status].dot,
++                      )}
++                    />
++                  )}
++                </span>
++                <span className="mt-1.5 w-full truncate text-center text-xs font-medium" dir="auto">
++                  {captain.name}
++                </span>
++                <span
++                  className="w-full truncate text-center text-2xs text-sidebar-muted-foreground"
++                  dir="auto"
++                >
++                  {crew > 0 ? `${crew} ${crew === 1 ? "thread" : "threads"}` : captain.role}
++                </span>
++              </button>
++              <span className="absolute top-0.5 right-0.5 opacity-0 group-hover/captain:opacity-100 has-focus-visible:opacity-100">
++                <Button
++                  size="icon-xs"
++                  variant="ghost"
++                  aria-label={`Edit ${captain.name}`}
++                  onClick={() => openCaptainDialog({ kind: "edit", captain })}
++                >
++                  <PencilIcon />
++                </Button>
++              </span>
++            </li>
++          );
++        })}
++      </ul>
++      {captains.length === 0 ? (
++        <p className="px-1 pb-1 text-xs text-sidebar-muted-foreground">
++          Make a captain to start and manage threads across your projects.
++        </p>
++      ) : null}
++      {request ? (
++        <DialogWindow key={request.key} onWindowClosed={close}>
++          <CaptainDialog request={request} close={close} onOpen={props.onOpen} />
++        </DialogWindow>
++      ) : null}
++    </section>
++  );
++}
++
++/** The machine's default model, or the first one that can run. The composer can change it later. */
++function defaultModel(
++  settings: ServerSettings,
++  entries: ReadonlyArray<ProviderInstanceEntry>,
++): ModelSelection | null {
++  const usable = entries.filter((entry) => entry.enabled && entry.installed && entry.isAvailable);
++  const saved = settings.defaultModelSelection;
++  if (saved && usable.some((entry) => entry.instanceId === saved.instanceId)) return saved;
++  const models = usable.flatMap((entry) =>
++    entry.models
++      .filter((model) => !model.isLegacy)
++      .map((model) => ({ instanceId: entry.instanceId, model })),
++  );
++  const pick = models.find(({ model }) => model.isDefault) ?? models[0];
++  return pick ? { instanceId: pick.instanceId, model: pick.model.slug } : null;
++}
++
++function CaptainDialog(props: {
++  readonly request: Request;
++  readonly close: () => void;
++  readonly onOpen: (ref: ScopedThreadRef) => void;
++}) {
++  const { request, close } = props;
++  const captain = request.kind === "edit" ? request.captain : null;
++  const thread =
++    request.kind === "edit"
++      ? request.captain.thread
++      : request.kind === "promote"
++        ? request.thread
++        : null;
++  const actions = useCaptainActions();
++  const [photos, setPhotos] = useCaptainPhotos();
++  const [name, setName] = useState(captain?.name ?? thread?.title.slice(0, MAX_NAME_LENGTH) ?? "");
++  const [role, setRole] = useState(captain?.role ?? "");
++  const [job, setJob] = useState("");
++  const [photo, setPhoto] = useState(thread ? photos[threadKeyOf(thread)] : undefined);
++  const [photoError, setPhotoError] = useState(false);
++  const [busy, setBusy] = useState(false);
++
++  const machines = useEnvironments().environments.filter(
++    (entry) => entry.connection.phase === "connected" && entry.serverConfig !== null,
++  );
++  const [machineId, setMachineId] = useState<EnvironmentId | null>(null);
++  const machine = machines.find((entry) => entry.environmentId === machineId) ?? machines[0];
++  const settingsId = machine?.environmentId ?? ("" as EnvironmentId);
++  const settings = useEnvironmentSettings(settingsId);
++  const providers = useAtomValue(providersIgnoringCheckedAtAtom(settingsId));
++  const policy = useManagedPolicy(settingsId);
++  const model = defaultModel(settings, providerInstanceEntriesFor(providers, settings, null));
++
++  const canSave =
++    !busy &&
++    name.trim() !== "" &&
++    (captain !== null || job.trim() !== "") &&
++    (thread !== null || (machine !== undefined && model !== null));
++
++  const savePhoto = (key: string) =>
++    setPhotos((all) => {
++      const { [key]: _, ...rest } = all;
++      return photo ? { ...rest, [key]: photo } : rest;
++    });
++
++  const submit = async () => {
++    if (!canSave) return;
++    const profile = { name: name.trim(), role: role.trim() };
++    setBusy(true);
++    if (thread) {
++      const saved = captain
++        ? await actions.save(thread, profile)
++        : await actions.promote(thread, profile, job.trim());
++      if (!saved) return setBusy(false);
++      savePhoto(threadKeyOf(thread));
++      return close();
++    }
++    if (!machine || !model) return;
++    const { environmentId } = machine;
++    const threadId = await actions.create({
++      ...profile,
++      job: job.trim(),
++      environmentId,
++      modelSelection: model,
++      runtimeMode:
++        clampManagedRuntimeMode(policy, settings.defaultRuntimeMode) ?? settings.defaultRuntimeMode,
++    });
++    if (threadId === null) return setBusy(false);
++    savePhoto(threadKeyOf({ environmentId, id: threadId }));
++    close();
++    props.onOpen(scopeThreadRef(environmentId, threadId));
++  };
++
++  return (
++    <Dialog open onOpenChange={(open) => !open && !busy && close()}>
++      <DialogPopup className="sm:max-w-md">
++        <form
++          className="flex min-h-0 flex-col"
++          onSubmit={(event) => {
++            event.preventDefault();
++            void submit();
++          }}
++        >
++          <DialogHeader>
++            <DialogTitle>
++              {captain ? "Edit captain" : thread ? "Make captain" : "New captain"}
++            </DialogTitle>
++            {captain ? null : (
++              <DialogDescription>
++                A captain owns one job and starts its own threads in any project.
++              </DialogDescription>
++            )}
++          </DialogHeader>
++          <DialogPanel>
++            <fieldset disabled={busy} className="grid min-w-0 gap-4">
++              <div className="flex items-center gap-4">
++                <label className="group/photo relative cursor-pointer rounded-full focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring">
++                  <Avatar photo={photo} name={name || "?"} className="size-20 text-3xl" />
++                  <span className="absolute right-0 bottom-0 rounded-full border bg-popover p-1.5">
++                    <CameraIcon className="size-3.5" />
++                  </span>
++                  <input
++                    type="file"
++                    aria-label="Profile photo"
++                    accept="image/png,image/jpeg,image/webp,image/gif"
++                    className="sr-only"
++                    onChange={async (event) => {
++                      const input = event.currentTarget;
++                      const file = input.files?.[0];
++                      input.value = "";
++                      if (!file) return;
++                      const next = await photoFromFile(file).catch(() => null);
++                      setPhotoError(next === null);
++                      if (next) setPhoto(next);
++                    }}
++                  />
++                </label>
++                <div className="grid gap-1 text-xs text-muted-foreground">
++                  <span>Click the photo to choose your own.</span>
++                  {photoError ? (
++                    <span role="alert" className="text-destructive-foreground">
++                      That image could not be read. Try a PNG or JPEG.
++                    </span>
++                  ) : null}
++                  {photo ? (
++                    <Button
++                      type="button"
++                      size="xs"
++                      variant="outline"
++                      className="w-fit"
++                      onClick={() => setPhoto(undefined)}
++                    >
++                      Remove photo
++                    </Button>
++                  ) : null}
++                </div>
++              </div>
++              <div className="grid gap-1.5">
++                <Label htmlFor="captain-name">Name</Label>
++                <Input
++                  id="captain-name"
++                  autoFocus
++                  autoComplete="off"
++                  maxLength={MAX_NAME_LENGTH}
++                  value={name}
++                  onChange={(event) => setName(event.currentTarget.value)}
++                />
++              </div>
++              <div className="grid gap-1.5">
++                <Label htmlFor="captain-role">Role (optional)</Label>
++                <Input
++                  id="captain-role"
++                  autoComplete="off"
++                  placeholder="Product engineering"
++                  maxLength={MAX_ROLE_LENGTH}
++                  value={role}
++                  onChange={(event) => setRole(event.currentTarget.value)}
++                />
++              </div>
++              {captain ? null : (
++                <div className="grid gap-1.5">
++                  <Label htmlFor="captain-job">Job</Label>
++                  <Textarea
++                    id="captain-job"
++                    rows={5}
++                    placeholder="What it owns, which projects it works in, and what good looks like."
++                    value={job}
++                    onChange={(event) => setJob(event.currentTarget.value)}
++                  />
++                </div>
++              )}
++              {thread === null && machines.length > 1 ? (
++                <div className="grid gap-1.5">
++                  <Label htmlFor="captain-machine">Runs on</Label>
++                  <Select
++                    value={machine?.environmentId ?? null}
++                    onValueChange={(next) => setMachineId(next)}
++                  >
++                    <SelectTrigger id="captain-machine">
++                      <SelectValue>{machine?.label}</SelectValue>
++                    </SelectTrigger>
++                    <SelectPopup>
++                      {machines.map((entry) => (
++                        <SelectItem key={entry.environmentId} value={entry.environmentId}>
++                          {entry.label}
++                        </SelectItem>
++                      ))}
++                    </SelectPopup>
++                  </Select>
++                </div>
++              ) : null}
++            </fieldset>
++          </DialogPanel>
++          <DialogFooter>
++            {captain ? (
++              <Button
++                type="button"
++                variant="ghost-destructive"
++                className="mr-auto"
++                disabled={busy}
++                onClick={async () => {
++                  setBusy(true);
++                  if (await actions.demote(captain.thread)) close();
++                  else setBusy(false);
++                }}
++              >
++                Stop being a captain
++              </Button>
++            ) : null}
++            <Button type="button" variant="outline" disabled={busy} onClick={close}>
++              Cancel
++            </Button>
++            <Button type="submit" disabled={!canSave}>
++              {captain ? "Save" : thread ? "Make captain" : "Create captain"}
++            </Button>
++          </DialogFooter>
++        </form>
++      </DialogPopup>
++    </Dialog>
++  );
++}
+diff --git a/apps/web/src/components/captains/captains.logic.ts b/apps/web/src/components/captains/captains.logic.ts
+new file mode 100644
+index 00000000..761ab738
+--- /dev/null
++++ b/apps/web/src/components/captains/captains.logic.ts
+@@ -0,0 +1,129 @@
++import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
++import {
++  hasUnseenCompletion,
++  resolveThreadListStatus,
++} from "@t3tools/client-runtime/state/thread-status";
++import type { ThreadId } from "@t3tools/contracts/baseSchemas";
++import { isListedThreadLineage, type ThreadGroup } from "@t3tools/contracts/orchestrationV2";
++
++/*
++ * A captain is a thread that leads its own thread group, `captain-<its thread id>`. The server puts
++ * every thread it launches in that group, so the group is the crew and nothing else is stored.
++ * The group's name is "Name · Role". Photos stay on this device: T3 group icons cannot hold one.
++ */
++type Thread = EnvironmentThreadShell;
++
++const SEPARATOR = " · ";
++export const MAX_NAME_LENGTH = 32;
++export const MAX_ROLE_LENGTH = 40;
++
++export type CaptainStatus = "attention" | "working" | "unread" | "idle";
++
++export interface Captain {
++  readonly key: string;
++  readonly thread: Thread;
++  readonly name: string;
++  readonly role: string;
++  readonly crew: ReadonlyArray<Thread>;
++}
++
++export const threadKeyOf = (thread: Pick<Thread, "environmentId" | "id">) =>
++  scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
++
++const oneLine = (text: string, max: number) =>
++  text
++    .replace(/[\s\p{Cc}]+/gu, " ")
++    .replaceAll(SEPARATOR, " ")
++    .trim()
++    .slice(0, max)
++    .trim();
++
++export const captainGroupId = (threadId: ThreadId) =>
++  `captain-${threadId.replace(/[^a-zA-Z0-9_-]/gu, "-")}`.slice(0, 64);
++
++export function captainGroup(threadId: ThreadId, rawName: string, rawRole: string): ThreadGroup {
++  const name = oneLine(rawName, MAX_NAME_LENGTH) || "Captain";
++  const role = oneLine(rawRole, MAX_ROLE_LENGTH);
++  return { id: captainGroupId(threadId), name: role ? `${name}${SEPARATOR}${role}` : name };
++}
++
++const isListed = (thread: Thread) =>
++  thread.archivedAt === null && thread.deletedAt === null && isListedThreadLineage(thread.lineage);
++
++export const isCaptain = (thread: Thread) => thread.group?.id === captainGroupId(thread.id);
++
++export function captainsOf(threads: ReadonlyArray<Thread>): Captain[] {
++  const listed = threads.filter(isListed);
++  return listed
++    .filter(isCaptain)
++    .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
++    .map((thread) => {
++      const [name = thread.title, role = ""] = thread.group!.name.split(SEPARATOR);
++      return {
++        key: threadKeyOf(thread),
++        thread,
++        name,
++        role,
++        crew: listed.filter(
++          (other) =>
++            other.environmentId === thread.environmentId &&
++            other.id !== thread.id &&
++            other.group?.id === thread.group!.id &&
++            other.settledOverride !== "settled",
++        ),
++      };
++    });
++}
++
++export function threadStatus(thread: Thread, lastVisitedAt: string | undefined): CaptainStatus {
++  const seen = { ...thread, lastVisitedAt };
++  const unread = hasUnseenCompletion(seen);
++  switch (resolveThreadListStatus(seen)) {
++    case "approval":
++    case "input":
++    case "action":
++    case "request":
++    case "limited":
++      return "attention";
++    case "preparing":
++    case "working":
++    case "waiting":
++      return "working";
++    case "failed":
++      return unread ? "attention" : "idle";
++    default:
++      return unread ? "unread" : "idle";
++  }
++}
++
++export function captainBrief(input: {
++  readonly name: string;
++  readonly role: string;
++  readonly job: string;
++}): string {
++  return `You are ${input.name}, a captain in T3 Code${input.role ? ` (${input.role})` : ""}. This thread is your permanent home. You own one job and run a crew of threads to get it done.
++
++## Your job
++${input.job}
++
++## How you work
++- You coordinate. Give coding work to its own thread instead of doing it here. Answer small questions yourself.
++- You have the user's standing permission to start threads for this job. Find projects with \`t3_project_list\`, then call \`t3_thread_launch\` with the right \`projectId\`, a short title, a complete brief with a clear definition of done, and \`notifyOnCompletion: true\` so you wake when it finishes. For code changes in a git repository, use a worktree.
++- Threads you launch join your crew automatically. Tell each one to do its own work and not to launch more threads.
++- When a thread finishes, check the real result yourself with \`t3_thread_read\`. Send fixes back with \`t3_thread_send\`, or start the next piece. Settle threads that are done.
++- Keep going until the goal is met, a limit is reached, or you need a decision from the user.
++
++## Limits, unless the user changes them
++- At most 4 crew threads running at once.
++- At most 3 rounds of fixes on one task. Then stop and explain what is stuck.
++- Never merge, deploy, delete data or message people outside T3 Code without the user's approval.
++
++## Other captains
++A captain is a thread whose group id is \`captain-\` plus its own thread id. Find them with \`t3_thread_list\` and \`allProjects: true\`. Send work that belongs to another captain with \`t3_thread_send\`, and say which thread to reply to. Do not send thanks: every message starts a run.
++
++## Reporting
++Tell the user what changed, what is running, and what needs them. Skip step-by-step narration.
++
++Reply now with one or two sentences introducing yourself and one useful first task you suggest. Then wait for the user.`;
++}
+diff --git a/apps/web/src/components/captains/photos.ts b/apps/web/src/components/captains/photos.ts
+new file mode 100644
+index 00000000..6fd77319
+--- /dev/null
++++ b/apps/web/src/components/captains/photos.ts
+@@ -0,0 +1,34 @@
++import * as Schema from "effect/Schema";
++
++import { useLocalStorage } from "../../hooks/useLocalStorage";
++
++const PHOTO_SIZE = 192;
++const Photos = Schema.Record(Schema.String, Schema.String);
++const NO_PHOTOS: typeof Photos.Type = {};
++
++/** Captain photos on this device, by scoped thread key. */
++export const useCaptainPhotos = () => useLocalStorage("t3captains:photos:v1", NO_PHOTOS, Photos);
++
++/** Crops an image to a centered square small enough to keep in local storage. */
++export async function photoFromFile(file: Blob): Promise<string> {
++  const image = await createImageBitmap(file);
++  const side = Math.min(image.width, image.height);
++  const canvas = document.createElement("canvas");
++  canvas.width = PHOTO_SIZE;
++  canvas.height = PHOTO_SIZE;
++  canvas
++    .getContext("2d")!
++    .drawImage(
++      image,
++      (image.width - side) / 2,
++      (image.height - side) / 2,
++      side,
++      side,
++      0,
++      0,
++      PHOTO_SIZE,
++      PHOTO_SIZE,
++    );
++  image.close();
++  return canvas.toDataURL("image/webp", 0.85);
++}
+diff --git a/apps/web/src/components/captains/useCaptainActions.ts b/apps/web/src/components/captains/useCaptainActions.ts
+new file mode 100644
+index 00000000..bdd02f61
+--- /dev/null
++++ b/apps/web/src/components/captains/useCaptainActions.ts
+@@ -0,0 +1,184 @@
++import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
++import {
++  type AtomCommandResult,
++  isAtomCommandInterrupted,
++  squashAtomCommandFailure,
++} from "@t3tools/client-runtime/state/runtime";
++import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
++import type { ModelSelection } from "@t3tools/contracts/modelSelection";
++import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
++import { useMessages } from "gt-react";
++
++import { newMessageId, newThreadId } from "../../lib/utils";
++import { readEnvironmentThreadGroupsEnabled, readThreadShells } from "../../state/entities";
++import { projectEnvironment } from "../../state/projects";
++import { serverEnvironment } from "../../state/server";
++import { threadEnvironment } from "../../state/threads";
++import { useAtomCommand } from "../../state/use-atom-command";
++import { useOrchestrationCommand } from "../../state/use-orchestration-command";
++import { stackedThreadToast, toastManager } from "../ui/toast";
++import { captainBrief, captainGroup, captainGroupId } from "./captains.logic";
++
++type Thread = EnvironmentThreadShell;
++interface Profile {
++  readonly name: string;
++  readonly role: string;
++}
++
++const QUIET = { reportFailure: false } as const;
++const message = (text: string) => ({
++  messageId: newMessageId(),
++  role: "user" as const,
++  text,
++  attachments: [],
++});
++
++export function useCaptainActions() {
++  const m = useMessages();
++  const setGroup = useOrchestrationCommand(threadEnvironment.setGroup, QUIET);
++  const setAutoSettle = useOrchestrationCommand(threadEnvironment.setAutoSettle, QUIET);
++  const updateMetadata = useOrchestrationCommand(threadEnvironment.updateMetadata, QUIET);
++  const startTurn = useOrchestrationCommand(threadEnvironment.startTurn, QUIET);
++  const openScratch = useAtomCommand(projectEnvironment.openScratch, QUIET);
++  const updateSettings = useAtomCommand(serverEnvironment.updateSettings, QUIET);
++
++  /** True when the command landed. A failure shows a toast. */
++  const landed = (title: string, result: AtomCommandResult<unknown, unknown>) => {
++    if (result._tag === "Success") return true;
++    if (!isAtomCommandInterrupted(result))
++      toastManager.add(
++        stackedThreadToast({
++          type: "error",
++          title,
++          description:
++            thrownErrorMessage(squashAtomCommandFailure(result), m) ??
++            "Check the connection to that machine and try again.",
++        }),
++      );
++    return false;
++  };
++
++  /** The server only gathers a captain's crew while its Thread groups setting is on. */
++  const enableGroups = async (environmentId: EnvironmentId, title: string) =>
++    readEnvironmentThreadGroupsEnabled(environmentId) ||
++    landed(
++      title,
++      await updateSettings({ environmentId, input: { patch: { threadGroupsEnabled: true } } }),
++    );
++
++  const keepOpen = async (environmentId: EnvironmentId, threadId: ThreadId) =>
++    landed(
++      "The captain may settle when idle",
++      await setAutoSettle({ environmentId, input: { threadId, enabled: false } }),
++    );
++
++  const create = async (
++    input: Profile & {
++      readonly job: string;
++      readonly environmentId: EnvironmentId;
++      readonly modelSelection: ModelSelection;
++      readonly runtimeMode: RuntimeMode;
++    },
++  ): Promise<ThreadId | null> => {
++    const failed = "Could not create the captain";
++    const { environmentId, modelSelection, runtimeMode } = input;
++    if (!(await enableGroups(environmentId, failed))) return null;
++    const scratch = await openScratch({ environmentId, input: {} });
++    if (scratch._tag === "Failure") {
++      landed(failed, scratch);
++      return null;
++    }
++    const threadId = newThreadId();
++    const started = await startTurn({
++      environmentId,
++      input: {
++        threadId,
++        message: message(captainBrief(input)),
++        modelSelection,
++        runtimeMode,
++        interactionMode: "default",
++        bootstrap: {
++          createThread: {
++            projectId: scratch.value.id,
++            title: input.name,
++            modelSelection,
++            runtimeMode,
++            interactionMode: "default",
++            branch: null,
++            worktreePath: null,
++            createdAt: new Date().toISOString(),
++            group: captainGroup(threadId, input.name, input.role),
++          },
++        },
++      },
++    });
++    if (!landed(failed, started)) return null;
++    await keepOpen(environmentId, threadId);
++    return threadId;
++  };
++
++  /** Renames a captain, or makes `thread` one. Its crew carries the same group name. */
++  const save = async (thread: Thread, profile: Profile): Promise<boolean> => {
++    const failed = "Could not save the captain";
++    const { environmentId } = thread;
++    if (!(await enableGroups(environmentId, failed))) return false;
++    if (profile.name !== thread.title) {
++      const renamed = await updateMetadata({
++        environmentId,
++        input: { threadId: thread.id, title: profile.name },
++      });
++      if (!landed(failed, renamed)) return false;
++    }
++    const group = captainGroup(thread.id, profile.name, profile.role);
++    const crew = readThreadShells().filter(
++      (other) =>
++        other.environmentId === environmentId &&
++        other.id !== thread.id &&
++        other.group?.id === group.id,
++    );
++    const results = await Promise.all(
++      [thread, ...crew].map((member) =>
++        setGroup({
++          environmentId,
++          input: { threadId: member.id, group, expectedGroup: member.group ?? null },
++        }),
++      ),
++    );
++    return results.every((result) => landed(failed, result));
++  };
++
++  const promote = async (thread: Thread, profile: Profile, job: string): Promise<boolean> => {
++    if (!(await save(thread, profile))) return false;
++    await keepOpen(thread.environmentId, thread.id);
++    // The thread is a captain from here on, so a brief that fails to send only shows a toast.
++    landed(
++      "Could not send the job",
++      await startTurn({
++        environmentId: thread.environmentId,
++        input: {
++          threadId: thread.id,
++          message: message(captainBrief({ ...profile, job })),
++          modelSelection: thread.modelSelection,
++          runtimeMode: thread.runtimeMode,
++          interactionMode: thread.interactionMode,
++        },
++      }),
++    );
++    return true;
++  };
++
++  /** Turns a captain back into an ordinary thread. Its crew stays together as a normal group. */
++  const demote = async (thread: Thread): Promise<boolean> => {
++    if (thread.group?.id !== captainGroupId(thread.id)) return true;
++    return landed(
++      "Could not remove the captain",
++      await setGroup({
++        environmentId: thread.environmentId,
++        input: { threadId: thread.id, group: null, expectedGroup: thread.group },
++      }),
++    );
++  };
++
++  return { create, save, promote, demote };
++}
+diff --git a/apps/web/src/components/threadActionMenu.logic.test.ts b/apps/web/src/components/threadActionMenu.logic.test.ts
+index 9308386e..625d8211 100644
+--- a/apps/web/src/components/threadActionMenu.logic.test.ts
++++ b/apps/web/src/components/threadActionMenu.logic.test.ts
+@@ -104,6 +104,7 @@ describe("buildSidebarThreadMenuItems", () => {
+       ]);
+     expect(disabled(items)).toEqual([
+       "pin",
++      "captain",
+       "rename",
+       "regenerate-title",
+       "organize",
+diff --git a/apps/web/src/components/threadActionMenu.logic.ts b/apps/web/src/components/threadActionMenu.logic.ts
+index 3a8301a9..158fe17a 100644
+--- a/apps/web/src/components/threadActionMenu.logic.ts
++++ b/apps/web/src/components/threadActionMenu.logic.ts
+@@ -23,6 +23,7 @@ export type ThreadActionMenuId =
+   | `snooze:${string}`
+   | "unsnooze"
+   | GroupMenuId
++  | "captain"
+   | "rename"
+   | "regenerate-title"
+   | "mark-unread"
+@@ -467,6 +468,7 @@ export function buildSidebarThreadMenuItems(
+   const groupedItems = joinMenuGroups([
+     status,
+     [
++      { id: "captain" as const, label: "Make captain…" },
+       {
+         id: "rename",
+         label: resolve(msg("Rename…")),
